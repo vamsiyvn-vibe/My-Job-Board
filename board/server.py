@@ -707,6 +707,11 @@ def init_sqlite_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_interview_reviews_date ON interview_reviews(interview_date)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_resume_requests_job_id_id ON resume_requests(job_id, id DESC)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_relevancy ON jobs(status, relevancy_score DESC, first_seen_at DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_jobs_company_name ON jobs(company_name)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_jobs_first_seen_at ON jobs(first_seen_at DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_events_job_id ON pipeline_events(job_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_applications_company_role ON applications(company, role)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_apply_requests_status_created ON apply_requests(status, created_at DESC)")
 
     conn.commit()
     conn.close()
@@ -1896,8 +1901,16 @@ def get_profile():
     row = cursor.fetchone()
     conn.close()
     if not row:
-        return jsonify({"onboarded": 0, "last_scanned_at": "2026-07-20 08:00 AM"})
+        return jsonify({
+            "onboarded": 0,
+            "last_scanned_at": "2026-07-20 08:00 AM",
+            "gemini_api_key_configured": False,
+            "llm_api_key_configured": False,
+        })
     res = dict(row)
+    res["gemini_api_key_configured"] = bool((res.pop("gemini_api_key", "") or "").strip())
+    res["llm_api_key_configured"] = bool((res.pop("llm_api_key", "") or "").strip())
+    res.pop("access_password_hash", None)
     if not res.get("last_scanned_at"):
         res["last_scanned_at"] = "2026-07-20 08:00 AM"
     return jsonify(res)
@@ -1923,7 +1936,8 @@ def save_profile():
         canonical_resume = data.get("canonical_resume", "")
         contributions_bank = json.dumps(data.get("contributions_bank", []))
         education = json.dumps(data.get("education", []))
-        gemini_api_key = data.get("gemini_api_key", "")
+        gemini_api_key = (data.get("gemini_api_key") or "").strip()
+        requested_llm_api_key = (data.get("llm_api_key") or "").strip()
         onboarded = int(data.get("onboarded", 1))
 
         # INSERT OR REPLACE rebuilds the whole row, so any column not listed resets to its
@@ -1931,7 +1945,13 @@ def save_profile():
         cursor.execute("SELECT * FROM profile WHERE id = 1")
         _existing = cursor.fetchone()
         _existing = dict(_existing) if _existing else {}
-        llm_api_key = data.get("llm_api_key", _existing.get("llm_api_key", ""))
+        clear_api_keys = data.get("clear_api_keys") is True
+        if clear_api_keys:
+            gemini_api_key = ""
+            llm_api_key = ""
+        else:
+            gemini_api_key = gemini_api_key or _existing.get("gemini_api_key", "")
+            llm_api_key = requested_llm_api_key or _existing.get("llm_api_key", "")
         llm_base_url = data.get("llm_base_url") or _existing.get("llm_base_url") or "https://api.groq.com/openai/v1"
         llm_model = data.get("llm_model") or _existing.get("llm_model") or "meta-llama/llama-4-scout-17b-16e-instruct"
         llm_daily_token_budget = int(data.get("llm_daily_token_budget", _existing.get("llm_daily_token_budget", 5000000)) or 5000000)
@@ -1967,7 +1987,12 @@ def save_profile():
         conn.commit()
         conn.close()
         
-        return jsonify({"success": True, "message": "Profile and onboarding criteria updated. Re-scored active job leads."})
+        return jsonify({
+            "success": True,
+            "message": "Profile and onboarding criteria updated. Re-scored active job leads.",
+            "gemini_api_key_configured": bool((gemini_api_key or "").strip()),
+            "llm_api_key_configured": bool((llm_api_key or "").strip()),
+        })
     except Exception as e:
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
@@ -2449,25 +2474,31 @@ def get_jobs():
         cohort_filter = request.args.get("cohort")
         search = request.args.get("q", "").strip().lower()
         min_score = request.args.get("min_score", type=int, default=0)
+        paginated = "limit" in request.args or "offset" in request.args
+        try:
+            page_size = int(request.args.get("limit", "50")) if paginated else None
+            page_offset = int(request.args.get("offset", "0")) if paginated else 0
+        except ValueError:
+            return jsonify({"error": "limit and offset must be integers"}), 400
+        if paginated and (page_size < 1 or page_size > 200 or page_offset < 0):
+            return jsonify({"error": "limit must be between 1 and 200 and offset must be non-negative"}), 400
         
-        cache_key = (status_filter, include_archived, cohort_filter, search, min_score)
+        cache_key = (status_filter, include_archived, cohort_filter, search, min_score, page_size, page_offset)
         now = time.time()
         if (now - _jobs_cache_time < 30) and (cache_key in _jobs_cache):
-            return jsonify(_jobs_cache[cache_key])
+            cached = _jobs_cache[cache_key]
+            return jsonify({
+                "jobs": cached["jobs"],
+                "total": cached["total"],
+                "limit": page_size,
+                "offset": page_offset,
+                "has_more": page_offset + len(cached["jobs"]) < cached["total"],
+            } if paginated else cached["jobs"])
 
         conn = get_db()
         cursor = conn.cursor()
         
-        # 1. Fetch resume requests in a single quick indexed lookup
-        resume_map = {}
-        try:
-            cursor.execute("SELECT job_id, status, doc_url FROM resume_requests ORDER BY id ASC")
-            for r in cursor.fetchall():
-                resume_map[r["job_id"]] = (r["status"], r["doc_url"])
-        except Exception:
-            pass
-
-        # 2. Query jobs with SUBSTR to avoid transferring massive raw HTML across virtual filesystem
+        # Query jobs with SUBSTR to avoid transferring massive raw HTML across virtual filesystem
         query = """
         SELECT id, company_name, title, location, salary, status, relevancy_score,
                first_seen_at, pipeline_status, resume_url, experience_fit, criteria_fit,
@@ -2495,7 +2526,10 @@ def get_jobs():
                 params.extend(matching_cos)
             else:
                 conn.close()
-                return jsonify({"jobs": [], "total": 0, "active": 0})
+                return jsonify({
+                    "jobs": [], "total": 0, "limit": page_size, "offset": page_offset,
+                    "has_more": False,
+                } if paginated else [])
         
         if search:
             conditions.append("(LOWER(title) LIKE ? OR LOWER(company_name) LIKE ? OR LOWER(location) LIKE ?)")
@@ -2505,14 +2539,39 @@ def get_jobs():
             conditions.append("relevancy_score >= ?")
             params.append(min_score)
                 
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
+        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
+        query += where_clause
+
+        total = None
+        if paginated:
+            cursor.execute("SELECT COUNT(*) AS total FROM jobs" + where_clause, params)
+            total = cursor.fetchone()["total"]
             
         # Sort by score desc, then date desc, then by title
-        query += " ORDER BY relevancy_score DESC, first_seen_at DESC, title ASC"
-        
-        cursor.execute(query, params)
+        query += " ORDER BY relevancy_score DESC, first_seen_at DESC, title ASC, id ASC"
+        query_params = list(params)
+        if paginated:
+            query += " LIMIT ? OFFSET ?"
+            query_params.extend((page_size, page_offset))
+
+        cursor.execute(query, query_params)
         rows = cursor.fetchall()
+
+        # Fetch resume requests only for this page rather than loading the full queue.
+        resume_map = {}
+        job_ids = [r["id"] if isinstance(r, dict) else r[0] for r in rows]
+        if job_ids:
+            try:
+                placeholders = ",".join("?" for _ in job_ids)
+                cursor.execute(
+                    "SELECT job_id, status, doc_url FROM resume_requests "
+                    f"WHERE job_id IN ({placeholders}) ORDER BY id ASC",
+                    job_ids,
+                )
+                for r in cursor.fetchall():
+                    resume_map[r["job_id"]] = (r["status"], r["doc_url"])
+            except Exception:
+                pass
         
         # Applied-to lookup, so the board can star a role you already applied to even when
         # the posting came back as a fresh row (repost, renamed company, changed punctuation).
@@ -2537,12 +2596,18 @@ def get_jobs():
         
         conn.close()
         
-        _jobs_cache[cache_key] = jobs
+        _jobs_cache[cache_key] = {"jobs": jobs, "total": total}
         _jobs_cache_time = now
-        return jsonify(jobs)
+        return jsonify({
+            "jobs": jobs,
+            "total": total,
+            "limit": page_size,
+            "offset": page_offset,
+            "has_more": page_offset + len(jobs) < total,
+        } if paginated else jobs)
     except Exception as e:
         print("get_jobs error:", e)
-        return jsonify([])
+        return (jsonify({"error": "Unable to load jobs"}), 500) if paginated else jsonify([])
 
 
 @app.route('/api/jobs/<string:job_id>/status', methods=['POST'])
