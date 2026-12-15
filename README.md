@@ -42,3 +42,7 @@ Then open **http://127.0.0.1:5050** in your browser.
 - **CI/CD**: `.gitlab-ci.yml` runs Python syntax checks, Flask route smoke tests, and Node JS syntax validation on every Merge Request.
 
 > **Privacy Note**: Personal data (databases, resumes, interview transcripts, rubrics, and API keys) are excluded via `.gitignore` and never stored in this repository.
+
+## API Notes
+- `GET /api/jobs` keeps its existing array response for the board. API clients can request bounded pages with `?limit=50&offset=0` (maximum `limit` is `200`); paginated responses include `jobs`, `total`, `limit`, `offset`, and `has_more`.
+- `GET /api/profile` never returns API key values. It includes `llm_api_key_configured` and `gemini_api_key_configured` booleans instead. Saving a blank key leaves the stored key unchanged; use the profile setting's explicit **Clear saved AI API keys** checkbox to remove both.

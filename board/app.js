@@ -1130,6 +1130,13 @@ function setupEventListeners() {
 
     // Profile Settings save
     elements.btnSaveProfileSettings.addEventListener('click', saveProfileSettings);
+    const clearApiKeys = document.getElementById('profile-clear-api-keys');
+    on(clearApiKeys, 'change', () => {
+        if (elements.profileLlmKeySettings) {
+            elements.profileLlmKeySettings.disabled = clearApiKeys.checked;
+            if (clearApiKeys.checked) elements.profileLlmKeySettings.value = '';
+        }
+    });
     
     // Add Company modal
     elements.btnShowAddCo.addEventListener('click', () => {
@@ -1443,8 +1450,10 @@ function fetchProfile() {
                     canonical_resume: data.canonical_resume || '',
                     contributions_bank: JSON.loadsSafely(data.contributions_bank, []),
                     education: JSON.loadsSafely(data.education, []),
-                    gemini_api_key: data.gemini_api_key || '',
-                    llm_api_key: data.llm_api_key || '',
+                    gemini_api_key: '',
+                    llm_api_key: '',
+                    gemini_api_key_configured: Boolean(data.gemini_api_key_configured),
+                    llm_api_key_configured: Boolean(data.llm_api_key_configured),
                     onboarded: data.onboarded || 0,
                     last_scanned_at: data.last_scanned_at || ''
                 };
@@ -4260,12 +4269,37 @@ function saveCandidateProfile() {
 }
 
 function saveProfileDataToServer() {
+    const clearApiKeys = document.getElementById('profile-clear-api-keys')?.checked || false;
     return fetch('/api/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(state.profile)
+        body: JSON.stringify({ ...state.profile, clear_api_keys: clearApiKeys })
     })
-    .then(res => res.json());
+    .then(res => res.json())
+    .then(data => {
+        if (data.success) {
+            state.profile.llm_api_key = '';
+            state.profile.gemini_api_key = '';
+            state.profile.llm_api_key_configured = data.llm_api_key_configured;
+            state.profile.gemini_api_key_configured = data.gemini_api_key_configured;
+            const clearToggle = document.getElementById('profile-clear-api-keys');
+            if (clearToggle) clearToggle.checked = false;
+            if (elements.profileLlmKeySettings) {
+                elements.profileLlmKeySettings.value = '';
+                elements.profileLlmKeySettings.disabled = false;
+                elements.profileLlmKeySettings.placeholder = data.llm_api_key_configured || data.gemini_api_key_configured
+                    ? 'Key saved (leave blank to keep it)'
+                    : 'Enter Groq API key (gsk_...)';
+            }
+            if (elements.onboardLlmKey) {
+                elements.onboardLlmKey.value = '';
+                elements.onboardLlmKey.placeholder = data.llm_api_key_configured || data.gemini_api_key_configured
+                    ? 'Key saved (leave blank to keep it)'
+                    : 'Enter your Groq API key (gsk_...)';
+            }
+        }
+        return data;
+    });
 }
 
 // Resume Tailoring UI selectors
@@ -5629,7 +5663,10 @@ function renderProfileTab() {
     elements.profileLocationsSettings.value = state.profile.locations.join(', ');
     elements.profileKeywordsSettings.value = state.profile.keywords.join(', ');
     if (elements.profileCompSettings) elements.profileCompSettings.value = state.profile.expected_comp || '';
-    elements.profileLlmKeySettings.value = state.profile.llm_api_key || state.profile.gemini_api_key || '';
+    elements.profileLlmKeySettings.value = '';
+    elements.profileLlmKeySettings.placeholder = state.profile.llm_api_key_configured || state.profile.gemini_api_key_configured
+        ? 'Key saved (leave blank to keep it)'
+        : 'Enter Groq API key (gsk_...)';
 
     // Populate companies list rows
     renderProfileCompaniesTable();
@@ -5816,7 +5853,10 @@ function showOnboardingWizard() {
     elements.onboardLocations.value = state.profile.locations ? state.profile.locations.join(', ') : 'New York, NYC, Remote';
     elements.onboardKeywords.value = state.profile.keywords ? state.profile.keywords.join(', ') : 'Product Manager, Product Management, Technical Product Manager';
     elements.onboardComp.value = state.profile.expected_comp || '';
-    elements.onboardLlmKey.value = state.profile.llm_api_key || state.profile.gemini_api_key || '';
+    elements.onboardLlmKey.value = '';
+    elements.onboardLlmKey.placeholder = state.profile.llm_api_key_configured || state.profile.gemini_api_key_configured
+        ? 'Key saved (leave blank to keep it)'
+        : 'Enter your Groq API key (gsk_...)';
     
     elements.onboardName.value = state.profile.name || '';
     elements.onboardEmail.value = state.profile.email || '';

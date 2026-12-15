@@ -7,6 +7,7 @@ python-syntax-and-boot:
   script:
     - pip install --no-cache-dir -r requirements.txt
     - python -m py_compile board/server.py scripts/check_new_jobs.py
+    - python -m unittest discover -s tests -v
     - |
       python - <<'EOF'
       import os, tempfile, sys
